@@ -1,0 +1,48 @@
+{
+  "useAer": true,
+  "maxClassesToRunWithoutAer": 10,
+  "testClassNameSimilarity": 0.35,
+  "ignoreClassContaining": [
+    "Handler",
+    "Helper",
+    "Constants",
+    "Utils"
+  ],
+  "aer": {
+    "testClassNameSimilarity": 0.65,
+    "codeCoverageThreshold": 60,
+    "alias": "aer-githook",
+    "targetPath": "",
+    "assignPerms": ["*"],
+    "assignPsg": ["*"],
+    "features": [],
+    "defaultNamespace": "",
+    "enforceGovernorLimits": false,
+    "allExceptions": false,
+    "watch": false,
+    "wiremock": [],
+    "wiremockDir": [],
+    "addr": "",
+    "db": "",
+    "aerOtherFlags": ""
+  },
+  "sfMutation": {
+    "threshold": 30,
+    "targetOrg": "",
+    "apiVersion": "",
+    "configFile": null,
+    "skipPatterns": [
+      "System\\.debug",
+      "Test\\.startTest",
+      "Test\\.stopTest"
+    ],
+    "includeMutators": [],
+    "excludeMutators": [],
+    "includeTestMethods": [],
+    "excludeTestMethods": [],
+    "mutationGrouping": true,
+    "dryRun": false,
+    "testSuites": [],
+    "reportDir": ""
+  }
+}

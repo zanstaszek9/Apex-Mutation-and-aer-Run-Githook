@@ -1,0 +1,4 @@
+#!/bin/sh
+node .husky/scripts/local-unit-tests/run-aer-tests.js
+#node .husky/scripts/mutation/run-mutation-tests.js pre-commit  #Uncomment, if need to run mutation testing per commit
+
