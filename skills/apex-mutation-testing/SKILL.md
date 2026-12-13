@@ -1,82 +1,79 @@
 ---
 name: apex-mutation-testing
 description: >-
-  Run mutation testing on Salesforce Apex classes using the SF CLI plugin (`sf apex mutation test run`).
-  Use when evaluating test suite quality, verifying test resilience against injected bugs,
-  or testing specific modified line ranges locally or against a Salesforce org.
+  Run mutation testing on Salesforce Apex classes (`sf apex mutation test run`) and
+  Record-Triggered Flows (`sf apex mutation flow run`) locally via `aer server` (v1.7.15+)
+  or against a Salesforce sandbox/scratch org. Use when evaluating test suite quality,
+  verifying test resilience against injected bugs, or testing modified line ranges.
 ---
 
-# Apex Mutation Testing
+# Salesforce Apex & Flow Mutation Testing
 
-Evaluates the effectiveness of Apex test suites by inserting deliberate syntax mutations (e.g. inverted conditions, mutated math operators, skipped void method calls) into production code and asserting that tests fail (kill the mutant).
+Evaluates the effectiveness of Apex tests and Flow Tests by injecting deliberate mutations into production Apex classes or Flow XML metadata and verifying that tests fail (kill the mutant).
+
+Requires `apex-mutation-testing@^2.1.2` (`v1.10.0+` for Flow mutations) and `aer v1.7.15+` for local `aer server` execution (no bridge proxy needed).
 
 ## 1. Determine Scope & Parameters
 
-1. **Target Class:** Select the Apex production class to mutate (`-c <ClassName>`).
-2. **Associated Test Classes:** Select corresponding test classes (`-t <TestClassName>`). Match by naming convention (`<Class>Test`) or token similarity.
-3. **Modified Line Ranges:** For focused diff testing, extract line ranges from git diff:
-   ```bash
-   git diff --unified=0 <FilePath>
-   ```
-   Pass line ranges via `-l <StartLine>-<EndLine>` (e.g. `-l 12-25` or `-l 45`).
-4. **Skip Patterns:** Exclude non-functional code statements from mutation using `-s`:
-   `-s "System\\.debug" "Test\\.startTest" "Test\\.stopTest"`
+### Apex Classes (`sf apex mutation test run`)
+- **Target Class:** `-c <ClassName>`
+- **Test Classes:** `-t <TestClassName>` (repeatable)
+- **Modified Line Ranges:** Extract from `git diff --unified=0 <FilePath>` and pass via `-l <Start>-<End>` (e.g. `-l 12-25`).
+- **Apex-only Flags:** `--mutation-grouping`, `-s "System\\.debug" "Test\\.startTest" "Test\\.stopTest"`, `--test-suite`, `--include-test-methods`, `--exclude-test-methods`.
+
+### Record-Triggered Flows (`sf apex mutation flow run`)
+- **Target Flow:** `-f <FlowApiName>` (supports Record-Triggered Before/After Save Flows without `<waits>` or `<screens>`).
+- **Flow Tests:** Auto-discovered via `/tooling/tests?category=flow` (optionally scope with `-t <FlowTestName>`).
+- **Modified Line Ranges:** Same `-l <Start>-<End>` from `git diff --unified=0 <FlowFilePath>`.
+- **Flow Mutators:** `RecordTriggerType`, `FormulaExpression`, `ConnectorBypass`, `DecisionOperator`, `Assignment` (`--include-mutators` / `--exclude-mutators`).
+- **Requirements:** Target org must be Sandbox / Scratch / Developer Edition (`--sandbox` on `aer server`) and API version `>= 66.0`. Do NOT pass Apex-only flags (`--mutation-grouping`, `-s`, `--test-suite`).
 
 ## 2. Choose Execution Target
 
-### Target A: Local AER Server (Fastest)
-Avoids remote deployments by running against a local `aer server` simulator.
+### Target A: Local AER Server (`aer v1.7.15+`, Fastest)
+Start `aer server` with `--sandbox` and `--seed-session-token` for instant CLI login without browser/OAuth scraping. Both Apex and Flow mutations share the same server instance.
 
-1. **Start AER Server:**
-   ```bash
-   aer server <packageDirectory> --assign-perms "<PermSet>" --assign-psg "<PSG>"
-   ```
-2. **Authenticate Local Org Alias:**
-   - Query OAuth code: `http://127.0.0.1:8080/services/oauth2/authorize?response_type=code&client_id=test&redirect_uri=http://localhost/callback`
-   - Exchange code at `/services/oauth2/token` for `access_token`.
-   - Register alias:
-     ```bash
-     sf org login access-token --instance-url http://127.0.0.1:8080 --alias aer-local --no-prompt
-     ```
-3. **Run Mutation Tests:**
-   ```bash
-   #create a directory for `-r` flag or the command will fail 
-   sf apex mutation test run -o aer-local -c <Class> -t <TestClass> -l <Lines> --mutation-grouping -r mutations/<runName>
-   ```
-   
-Whole example:
+#### Apex Mutation with AER Server (PowerShell)
 ```powershell
-#Running aer server
-$job = Start-Job { Set-Location $using:PWD; aer server force-app }
-
-#Authentication to SF CLI
-$auth =  Invoke-WebRequest -Uri "http://127.0.0.1:8080/services/oauth2/authorize?response_type=code&client_id=test&redirect_uri=http://localhost/callback" -MaximumRedirection 0 -ErrorAction SilentlyContinue  -UseBasicParsing
-
-$code = $auth.content.substring($auth.content.indexOf('00D'), 70).replace("%21", "!");
-$tokenResp = Invoke-RestMethod -Uri "http://127.0.0.1:8080/services/oauth2/token" -Method POST -Body @{ grant_type = "authorization_code"; code = $code; client_id = "test"; client_secret = "test"; redirect_uri = "http://localhost/callback" } -ContentType "application/x-www-form-urlencoded"
-
-$env:SF_ACCESS_TOKEN = $tokenResp.access_token
-sf org login access-token --instance-url "http://127.0.0.1:8080" --alias aer-local --no-prompt
-
-#Running mutation testing, reporting in separate folder
-$path = "mutations/mutation-$(Get-Date -Format 'yyyyMMddHHmmss')"
+$apexToMutate = "PersonDataService"
+$apexTest = "PersonDataServiceTest"
+$p = Start-Process aer -ArgumentList "server","force-app/main","--assign-perms","dreamhouse","--seed-session-token","00D000000000000!aer","--sandbox" -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 3
+$env:SF_ACCESS_TOKEN = "00D000000000000!aer"
+sf org login access-token --instance-url http://127.0.0.1:8080 --alias aer-local --no-prompt
+$path = "mutations/apex-$(Get-Date -Format 'yyyyMMddHHmmss')"
 New-Item -ItemType Directory -Path $path -Force | Out-Null
-
-$mutationTime = Measure-Command {
-    sf apex mutation test run -o aer-local -c ContactService -t ContactTriggerTest -r $path| Out-Default
-}
-Write-Host "👽  Mutation testing ended in $($mutationTime.TotalSeconds) seconds" -ForegroundColor DarkGreen
+$t = Measure-Command { sf apex mutation test run -c $apexToMutate -t $apexTest -o aer-local -r $path | Out-Default }
+Write-Host "Mutation testing ended in $([math]::Round($t.TotalSeconds, 2))s -> $path" -ForegroundColor DarkGreen
+Stop-Process $p -Force
 ```
 
-### Target B: Standard Salesforce Org / Scratch Org
-Executes directly against an authenticated Salesforce org:
+#### Flow Mutation with AER Server (PowerShell)
+```powershell
+$flowToMutate = "Property_Before_Save"
+$p = Start-Process aer -ArgumentList "server","force-app/main","--assign-perms","dreamhouse","--seed-session-token","00D000000000000!aer","--sandbox" -PassThru -WindowStyle Hidden
+Start-Sleep -Seconds 3
+$env:SF_ACCESS_TOKEN = "00D000000000000!aer"
+sf org login access-token --instance-url http://127.0.0.1:8080 --alias aer-local --no-prompt
+$path = "mutations/flow-$(Get-Date -Format 'yyyyMMddHHmmss')"
+New-Item -ItemType Directory -Path $path -Force | Out-Null
+$t = Measure-Command { sf apex mutation flow run -f $flowToMutate -o aer-local -r $path | Out-Default }
+Write-Host "Mutation testing ended in $([math]::Round($t.TotalSeconds, 2))s -> $path" -ForegroundColor DarkGreen
+Stop-Process $p -Force
+```
 
-```bash
+> Always create the `-r` report directory before running or the CLI will reject the path. Unlicensed `aer server` shuts down after 5 minutes.
+
+### Target B: Standard Salesforce Sandbox / Scratch Org
+```powershell
+# Apex mutation
 sf apex mutation test run -o <orgAlias> -c <Class> -t <TestClass> -l <Lines> --mutation-grouping -r mutations/<runName>
+
+# Flow mutation
+sf apex mutation flow run -o <orgAlias> -f <FlowApiName> -l <Lines> -r mutations/<runName>
 ```
 
 ## 3. Analyze Results
 
-- **Mutation Score:** Calculated as `(Killed Mutants / Total Mutants) * 100%`.
-- **Surviving Mutants:** Inspect the report directory (`mutations/<runName>/mutation.html` or JSON) to see surviving mutations and add missing assertions to test methods.
-- **Grouped Mutations:** Use `--mutation-grouping` to test multiple independent mutations in batches for faster execution.
+- **Mutation Score:** Calculated as `(Killed Mutants / Total Mutants) * 100%` (unrounded).
+- **Surviving Mutants:** Open the generated HTML report in `mutations/<runName>/` to inspect surviving mutants and add missing assertions to Apex tests or FlowTests.

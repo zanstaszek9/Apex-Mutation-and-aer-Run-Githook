@@ -11,6 +11,8 @@ process.env.NODE_NO_WARNINGS = '1';
  * All project overrides should reside in .husky/configs/mutation.config.json
  * and private developer overrides in .husky/configs/mutation.local.json.
  */
+const DEFAULT_SEED_SESSION_TOKEN = '00D000000000000!aer_githook';
+
 const DEFAULT_CONFIG = {
   useAer: true,
   maxNonAerClasses: 10,
@@ -29,6 +31,7 @@ const DEFAULT_CONFIG = {
     defaultNamespace: '',
     enforceGovernorLimits: false,
     allExceptions: false,
+    skipErrors: true,
     watch: false,
     wiremock: [],
     wiremockDir: [],
@@ -46,8 +49,10 @@ const DEFAULT_CONFIG = {
       'Test\\.startTest',
       'Test\\.stopTest'
     ],
-    includeMutators: [],
-    excludeMutators: [],
+    includeApexMutators: [],
+    excludeApexMutators: [],
+    includeFlowMutators: [],
+    excludeFlowMutators: [],
     includeTestMethods: [],
     excludeTestMethods: [],
     mutationGrouping: true,
@@ -60,6 +65,7 @@ let spawnedAerProcess = null;
 let aerServerStartTime = 0;
 let currentAerPackageDirectory = '';
 let lastAerServerCommandString = '';
+const failedAerPackages = new Set();
 
 let cachedStdin = null;
 
@@ -202,63 +208,88 @@ function findMetadataNamesBySuffix(searchDir, suffix) {
 }
 
 /**
+ * Checks whether a project-level .aerrc file exists in the repository root.
+ * When present, .aerrc takes priority for AER flags (permissions, PSG, features, etc.)
+ * because explicit CLI flags override .aerrc defaults in aer.
+ * @param {string} cwd - Repository root directory
+ * @returns {boolean}
+ */
+function hasProjectAerRc(cwd = process.cwd()) {
+  return fs.existsSync(path.join(cwd, '.aerrc'));
+}
+
+/**
  * Constructs CLI arguments array for aer server execution.
+ * When .aerrc is present, defers permissions/features/server options to .aerrc and only passes
+ * required lifecycle flags (--sandbox, --seed-session-token) plus explicit aerOtherFlags.
  * @param {Object} config - Configuration object
  * @param {string} targetPackageDirectory - Relative package directory (e.g. force-app/main)
+ * @param {boolean} aerRcExists - Whether .aerrc exists in repo root
  * @returns {string[]} Argument list for spawn
  */
-function buildAerServerArguments(config, targetPackageDirectory) {
+function buildAerServerArguments(config, targetPackageDirectory, aerRcExists = hasProjectAerRc()) {
   const args = ['server', targetPackageDirectory];
 
-  const rawPerms = getConfigValue(config, 'assignPerms', 'aer');
-  if (rawPerms) {
-    let permList = Array.isArray(rawPerms) ? rawPerms : [rawPerms];
-    if (permList.length === 1 && permList[0] === '*') {
-      permList = findMetadataNamesBySuffix(targetPackageDirectory, '.permissionset-meta.xml');
+  if (!aerRcExists) {
+    const rawPerms = getConfigValue(config, 'assignPerms', 'aer');
+    if (rawPerms) {
+      let permList = Array.isArray(rawPerms) ? rawPerms : [rawPerms];
+      if (permList.length === 1 && permList[0] === '*') {
+        permList = findMetadataNamesBySuffix(targetPackageDirectory, '.permissionset-meta.xml');
+      }
+      permList.forEach(perm => args.push('--assign-perms', perm));
     }
-    permList.forEach(perm => args.push('--assign-perms', perm));
-  }
 
-  const rawPsg = getConfigValue(config, 'assignPsg', 'aer');
-  if (rawPsg) {
-    let psgList = Array.isArray(rawPsg) ? rawPsg : [rawPsg];
-    if (psgList.length === 1 && psgList[0] === '*') {
-      psgList = findMetadataNamesBySuffix(targetPackageDirectory, '.permissionsetgroup-meta.xml');
+    const rawPsg = getConfigValue(config, 'assignPsg', 'aer');
+    if (rawPsg) {
+      let psgList = Array.isArray(rawPsg) ? rawPsg : [rawPsg];
+      if (psgList.length === 1 && psgList[0] === '*') {
+        psgList = findMetadataNamesBySuffix(targetPackageDirectory, '.permissionsetgroup-meta.xml');
+      }
+      psgList.forEach(group => args.push('--assign-psg', group));
     }
-    psgList.forEach(group => args.push('--assign-psg', group));
+
+    const enabledFeatures = getConfigValue(config, 'features', 'aer');
+    if (Array.isArray(enabledFeatures) && enabledFeatures.length > 0) {
+      enabledFeatures.forEach(feature => args.push('--feature', feature));
+    }
+
+    const defaultNamespace = getConfigValue(config, 'defaultNamespace', 'aer');
+    if (defaultNamespace) args.push('--default-namespace', defaultNamespace);
+
+    if (getConfigValue(config, 'enforceGovernorLimits', 'aer')) args.push('--enforce-governor-limits');
+    if (getConfigValue(config, 'allExceptions', 'aer')) args.push('--all-exceptions');
+    if (getConfigValue(config, 'watch', 'aer')) args.push('--watch');
+
+    const wiremockStubs = getConfigValue(config, 'wiremock', 'aer');
+    if (Array.isArray(wiremockStubs) && wiremockStubs.length > 0) {
+      wiremockStubs.forEach(stub => args.push('--wiremock', stub));
+    }
+
+    const wiremockDirectories = getConfigValue(config, 'wiremockDir', 'aer');
+    if (Array.isArray(wiremockDirectories) && wiremockDirectories.length > 0) {
+      wiremockDirectories.forEach(dir => args.push('--wiremock-dir', dir));
+    }
+
+    const bindAddress = getConfigValue(config, 'addr', 'aer');
+    if (bindAddress) args.push('--addr', bindAddress);
+
+    const databasePath = getConfigValue(config, 'db', 'aer');
+    if (databasePath) args.push('--db', databasePath);
   }
-
-  const enabledFeatures = getConfigValue(config, 'features', 'aer');
-  if (Array.isArray(enabledFeatures) && enabledFeatures.length > 0) {
-    enabledFeatures.forEach(feature => args.push('--feature', feature));
-  }
-
-  const defaultNamespace = getConfigValue(config, 'defaultNamespace', 'aer');
-  if (defaultNamespace) args.push('--default-namespace', defaultNamespace);
-
-  if (getConfigValue(config, 'enforceGovernorLimits', 'aer')) args.push('--enforce-governor-limits');
-  if (getConfigValue(config, 'allExceptions', 'aer')) args.push('--all-exceptions');
-  if (getConfigValue(config, 'watch', 'aer')) args.push('--watch');
-
-  const wiremockStubs = getConfigValue(config, 'wiremock', 'aer');
-  if (Array.isArray(wiremockStubs) && wiremockStubs.length > 0) {
-    wiremockStubs.forEach(stub => args.push('--wiremock', stub));
-  }
-
-  const wiremockDirectories = getConfigValue(config, 'wiremockDir', 'aer');
-  if (Array.isArray(wiremockDirectories) && wiremockDirectories.length > 0) {
-    wiremockDirectories.forEach(dir => args.push('--wiremock-dir', dir));
-  }
-
-  const bindAddress = getConfigValue(config, 'addr', 'aer');
-  if (bindAddress) args.push('--addr', bindAddress);
-
-  const databasePath = getConfigValue(config, 'db', 'aer');
-  if (databasePath) args.push('--db', databasePath);
 
   const additionalFlags = getConfigValue(config, 'aerOtherFlags', 'aer');
   if (additionalFlags) {
     args.push(...String(additionalFlags).split(/\s+/).filter(Boolean));
+  }
+
+  // --sandbox and --seed-session-token are required for Flow mutations and simplify CLI auth
+  if (!args.includes('--sandbox')) {
+    args.push('--sandbox');
+  }
+  if (!args.includes('--seed-session-token')) {
+    const seedToken = getConfigValue(config, 'seedSessionToken', 'aer') || DEFAULT_SEED_SESSION_TOKEN;
+    args.push('--seed-session-token', seedToken);
   }
 
   return args;
@@ -283,12 +314,14 @@ function buildSfMutationFlags(config) {
   const customConfigFile = getConfigValue(config, 'configFile', 'sfMutation');
   if (customConfigFile) flags.push(`--config-file "${customConfigFile}"`);
 
-  const includeMutators = getConfigValue(config, 'includeMutators', 'sfMutation');
+  const includeMutators = getConfigValue(config, 'includeApexMutators', 'sfMutation')
+    ?? getConfigValue(config, 'includeMutators', 'sfMutation');
   if (Array.isArray(includeMutators) && includeMutators.length > 0) {
     flags.push(`--include-mutators ${includeMutators.join(' ')}`);
   }
 
-  const excludeMutators = getConfigValue(config, 'excludeMutators', 'sfMutation');
+  const excludeMutators = getConfigValue(config, 'excludeApexMutators', 'sfMutation')
+    ?? getConfigValue(config, 'excludeMutators', 'sfMutation');
   if (Array.isArray(excludeMutators) && excludeMutators.length > 0) {
     flags.push(`--exclude-mutators ${excludeMutators.join(' ')}`);
   }
@@ -306,6 +339,36 @@ function buildSfMutationFlags(config) {
   const skipPatterns = getConfigValue(config, 'skipPatterns', 'sfMutation');
   if (Array.isArray(skipPatterns) && skipPatterns.length > 0) {
     flags.push(`-s ${skipPatterns.map(pattern => `"${pattern}"`).join(' ')}`);
+  }
+
+  const apiVersion = getConfigValue(config, 'apiVersion', 'sfMutation');
+  if (apiVersion) flags.push(`--api-version ${apiVersion}`);
+
+  return flags.join(' ');
+}
+
+/**
+ * Builds optional CLI flag string for sf apex mutation flow run.
+ * Ignores Apex-only flags (mutationGrouping, skipPatterns, testSuites, include/excludeTestMethods).
+ * @param {Object} config - Configuration object
+ * @returns {string} Formatted CLI flags
+ */
+function buildSfFlowMutationFlags(config) {
+  const flags = [];
+
+  if (getConfigValue(config, 'dryRun', 'sfMutation')) flags.push('--dry-run');
+
+  const customConfigFile = getConfigValue(config, 'configFile', 'sfMutation');
+  if (customConfigFile) flags.push(`--config-file "${customConfigFile}"`);
+
+  const includeFlowMutators = getConfigValue(config, 'includeFlowMutators', 'sfMutation');
+  if (Array.isArray(includeFlowMutators) && includeFlowMutators.length > 0) {
+    flags.push(`--include-mutators ${includeFlowMutators.join(' ')}`);
+  }
+
+  const excludeFlowMutators = getConfigValue(config, 'excludeFlowMutators', 'sfMutation');
+  if (Array.isArray(excludeFlowMutators) && excludeFlowMutators.length > 0) {
+    flags.push(`--exclude-mutators ${excludeFlowMutators.join(' ')}`);
   }
 
   const apiVersion = getConfigValue(config, 'apiVersion', 'sfMutation');
@@ -429,16 +492,19 @@ function getChangedFiles(mode) {
 }
 
 /**
- * Resolves the Salesforce package directory (2 levels above 'classes/') for modular SFDX projects.
- * @param {string} filePath - Path to class file
+ * Resolves the Salesforce package directory (2 levels above 'classes/', 'flows/', or 'flowtests/') for modular SFDX projects.
+ * @param {string} filePath - Path to metadata file
  * @returns {string} Package directory (e.g. force-app/main)
  */
 function getPackageDirectory(filePath) {
   const normalizedPath = filePath.replace(/\\/g, '/');
   const pathParts = normalizedPath.split('/');
-  const classesIndex = pathParts.findIndex(part => part.toLowerCase() === 'classes');
-  if (classesIndex >= 2) {
-    return pathParts.slice(0, classesIndex - 1).join('/');
+  const metadataFolderIndex = pathParts.findIndex(part => {
+    const lower = part.toLowerCase();
+    return lower === 'classes' || lower === 'flows' || lower === 'flowtests';
+  });
+  if (metadataFolderIndex >= 2) {
+    return pathParts.slice(0, metadataFolderIndex - 1).join('/');
   }
   return 'force-app/main';
 }
@@ -493,11 +559,14 @@ function stopAerServerProcess() {
   currentAerPackageDirectory = '';
 }
 
-async function aerAuthorize(aerCmdArgs) {
-  const authEndpointUrl = 'http://127.0.0.1:8080/services/oauth2/authorize?response_type=code&client_id=test&redirect_uri=http://localhost/callback';
+async function waitForAerServerReady(aerCmdArgs, serverBaseUrl, seedToken) {
   let aerErrorOutput = '';
-  spawnedAerProcess = spawn('aer', aerCmdArgs, {detached: true});
+  let exitCode = null;
+  spawnedAerProcess = spawn('aer', aerCmdArgs, { detached: true });
 
+  spawnedAerProcess.on('exit', code => {
+    exitCode = code ?? 1;
+  });
   if (spawnedAerProcess.stderr) {
     spawnedAerProcess.stderr.on('data', chunk => {
       aerErrorOutput += chunk.toString();
@@ -510,46 +579,29 @@ async function aerAuthorize(aerCmdArgs) {
   }
   spawnedAerProcess.unref();
 
-  let authResponse = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  // Poll up to 60s (120 * 500ms) for large repos; breaks immediately on HTTP 200 or process exit
+  let isReady = false;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (exitCode !== null) break;
     await new Promise(resolve => setTimeout(resolve, 500));
+    if (exitCode !== null) break;
     try {
-      authResponse = await fetch(authEndpointUrl, {redirect: 'manual'});
-      if (authResponse && (authResponse.status === 200 || authResponse.status === 302)) break;
-    } catch {
-    }
+      const res = await fetch(`${serverBaseUrl}/services/data/`, {
+        headers: { Authorization: `Bearer ${seedToken}` }
+      });
+      if (res && res.status === 200) {
+        isReady = true;
+        break;
+      }
+    } catch {}
   }
-  return {aerErrorOutput, authResponse};
-}
-
-async function aerGetAccessToken(authResponse) {
-  const htmlContent = await authResponse.text();
-  const codeStartIndex = htmlContent.indexOf('00D');
-  let tokenData = null;
-  if (codeStartIndex !== -1) {
-    const codeEndIndex = htmlContent.indexOf('">', codeStartIndex);
-    const authCode = (codeEndIndex !== -1 ? htmlContent.substring(codeStartIndex, codeEndIndex) : htmlContent.substring(codeStartIndex)).replace(/%21/g, '!');
-
-    const tokenResponse = await fetch('http://127.0.0.1:8080/services/oauth2/token', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: authCode,
-        client_id: 'test',
-        client_secret: 'test',
-        redirect_uri: 'http://localhost/callback'
-      })
-    });
-    tokenData = await tokenResponse.json();
-  }
-  return tokenData;
+  return { aerErrorOutput, isReady, exitedEarly: exitCode !== null };
 }
 
 /**
- * Ensures AER server is running for the exact target package directory and performs OAuth token login.
+ * Ensures AER server is running for the exact target package directory and authenticates via --seed-session-token.
  * Reuses the active running server instance if already initialized for the same package directory.
- * Automated retry is performed if server launch fails.
+ * Fails fast without retrying when aer exits immediately (e.g. type/config error) and caches failed packages for the run.
  * @param {string} targetPackageDirectory - Relative path to package directory
  * @param {Object} config - Active configuration
  * @returns {Promise<boolean>} True if server is running and authenticated for target package
@@ -557,6 +609,10 @@ async function aerGetAccessToken(authResponse) {
 async function ensureAerServerRunning(targetPackageDirectory, config) {
   const isAerEnabled = getConfigValue(config, 'useAer');
   if (!isAerEnabled) return true;
+
+  if (failedAerPackages.has(targetPackageDirectory)) {
+    return false;
+  }
 
   const aerOrgAlias = getConfigValue(config, 'alias', 'aer');
   const isServerRunning = Boolean(spawnedAerProcess && currentAerPackageDirectory === targetPackageDirectory);
@@ -573,25 +629,23 @@ async function ensureAerServerRunning(targetPackageDirectory, config) {
   console.info(color(`ℹ️ Starting AER server for: ${targetPackageDirectory} with alias: ${aerOrgAlias}. Authenticating...`, 'cyan'));
 
   const aerCmdArgs = buildAerServerArguments(config, targetPackageDirectory);
+  const seedTokenIndex = aerCmdArgs.indexOf('--seed-session-token');
+  const seedToken = seedTokenIndex !== -1 ? aerCmdArgs[seedTokenIndex + 1] : DEFAULT_SEED_SESSION_TOKEN;
+  const bindAddress = getConfigValue(config, 'addr', 'aer') || '127.0.0.1:8080';
+  const serverBaseUrl = bindAddress.startsWith('http') ? bindAddress : `http://${bindAddress}`;
   lastAerServerCommandString = `aer ${aerCmdArgs.join(' ')}`;
 
-
   for (let serverAttempt = 1; serverAttempt <= 2; serverAttempt++) {
-    let {aerErrorOutput, authResponse} = await aerAuthorize(aerCmdArgs);
+    const { aerErrorOutput, isReady, exitedEarly } = await waitForAerServerReady(aerCmdArgs, serverBaseUrl, seedToken);
 
-    if (authResponse) {
+    if (isReady) {
       try {
-        const tokenData = await aerGetAccessToken(authResponse);
-
-        if (tokenData && tokenData.access_token) {
-          execSync(`sf org login access-token --instance-url http://127.0.0.1:8080 --alias ${aerOrgAlias} --no-prompt`, {
-            env: { ...process.env, SF_ACCESS_TOKEN: tokenData.access_token },
-            stdio: 'ignore'
-          });
-        }
-
+        execSync(`sf org login access-token --instance-url ${serverBaseUrl} --alias ${aerOrgAlias} --no-prompt`, {
+          env: { ...process.env, SF_ACCESS_TOKEN: seedToken },
+          stdio: 'ignore'
+        });
       } catch (err) {
-        console.warn(color(`⚠️ OAuth authentication warning: ${err.message}`, 'yellow'));
+        console.warn(color(`⚠️ Access token login warning: ${err.message}`, 'yellow'));
       }
 
       aerServerStartTime = performance.now();
@@ -601,16 +655,18 @@ async function ensureAerServerRunning(targetPackageDirectory, config) {
 
     stopAerServerProcess();
 
-    if (serverAttempt < 2) {
+    if (!exitedEarly && serverAttempt < 2) {
       console.warn(color(`⚠️ AER server launch attempt ${serverAttempt} failed. Retrying in 1 second...`, 'yellow'));
       await new Promise(resolve => setTimeout(resolve, 1000));
     } else {
-      console.error(color(`❌ Failed to start AER server on port 8080 for package: ${targetPackageDirectory}`, 'brightRed'));
+      failedAerPackages.add(targetPackageDirectory);
+      console.error(color(`❌ Failed to start AER server on ${bindAddress} for package: ${targetPackageDirectory}`, 'brightRed'));
       if (aerErrorOutput.trim()) {
         console.error(color(`\n--- AER Server Output/Errors ---\n${aerErrorOutput.trim()}\n--------------------------------\n`, 'yellow'));
       } else {
         console.error(color(`  ► Command: ${lastAerServerCommandString}\n`, 'cyan'));
       }
+      break;
     }
   }
 
@@ -666,21 +722,122 @@ function getModifiedClasses(mode, ignoredPatterns = [], explicitFileList = null)
 }
 
 /**
- * Evaluates whether mutation testing should be skipped (e.g. no classes modified or non-AER limit exceeded).
+ * Extracts <flowApiName> from a FlowTest XML string.
+ * @param {string} xmlContent
+ * @returns {string|null}
+ */
+function extractFlowApiNameFromTestXml(xmlContent) {
+  if (!xmlContent || typeof xmlContent !== 'string') return null;
+  const match = /<flowApiName>\s*([^<\s]+)\s*<\/flowApiName>/i.exec(xmlContent);
+  return match ? match[1] : null;
+}
+
+/**
+ * Checks whether a Flow XML file is a supported Record-Triggered Flow (Before/After Save, no waits/screens).
+ * Autolaunched (non-triggered), Screen, Delete, Schedule, and PlatformEvent Flows are excluded.
+ * @param {string} filePath - Path to .flow-meta.xml
+ * @returns {boolean}
+ */
+function isSupportedRecordTriggeredFlow(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const xml = fs.readFileSync(filePath, 'utf-8');
+    const isAutoLaunched = /<processType>\s*AutoLaunchedFlow\s*<\/processType>/i.test(xml);
+    const isRecordBeforeOrAfterSave = /<triggerType>\s*Record(?:Before|After)Save\s*<\/triggerType>/i.test(xml);
+    const hasUnsupportedElements = /<(?:waits|screens)\b/i.test(xml);
+    return isAutoLaunched && isRecordBeforeOrAfterSave && !hasUnsupportedElements;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Recursively scans a package directory for FlowTest files targeting the given Flow API name.
+ * @param {string} flowApiName - Flow API name
+ * @param {string} packageDirectory - Package directory to scan
+ * @returns {string[]} Matching FlowTest API names
+ */
+function findFlowTestsForFlow(flowApiName, packageDirectory) {
+  const matches = [];
+  if (!flowApiName || !packageDirectory || !fs.existsSync(packageDirectory)) return matches;
+  const targetLower = flowApiName.toLowerCase();
+
+  function scan(dir) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        scan(fullPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.flowtest-meta.xml')) {
+        try {
+          const xml = fs.readFileSync(fullPath, 'utf-8');
+          const owner = extractFlowApiNameFromTestXml(xml);
+          if (owner && owner.toLowerCase() === targetLower) {
+            matches.push(entry.name.slice(0, entry.name.length - '.flowtest-meta.xml'.length));
+          }
+        } catch {}
+      }
+    }
+  }
+
+  scan(packageDirectory);
+  return matches;
+}
+
+/**
+ * Categorizes changed Flow and FlowTest metadata files from git diff.
+ * @param {string} mode - Git execution mode ('pre-commit' | 'pre-push')
+ * @param {string[]|null} explicitFileList - Optional explicit list of file paths
+ * @returns {{flows: Array, flowTests: Array}}
+ */
+function getModifiedFlows(mode, explicitFileList = null) {
+  const modifiedFilePaths = Array.isArray(explicitFileList) ? explicitFileList : getChangedFiles(mode);
+  const flows = [];
+  const flowTests = [];
+
+  modifiedFilePaths.forEach(filePath => {
+    const lower = filePath.toLowerCase();
+    if (lower.endsWith('.flow-meta.xml')) {
+      const name = path.basename(filePath).slice(0, -'.flow-meta.xml'.length);
+      flows.push({ filePath, name, packageDirectory: getPackageDirectory(filePath) });
+    } else if (lower.endsWith('.flowtest-meta.xml')) {
+      const name = path.basename(filePath).slice(0, -'.flowtest-meta.xml'.length);
+      let flowApiName = null;
+      try {
+        if (fs.existsSync(filePath)) {
+          flowApiName = extractFlowApiNameFromTestXml(fs.readFileSync(filePath, 'utf-8'));
+        }
+      } catch {}
+      flowTests.push({ filePath, name, flowApiName, packageDirectory: getPackageDirectory(filePath) });
+    }
+  });
+
+  return { flows, flowTests };
+}
+
+/**
+ * Evaluates whether mutation testing should be skipped (e.g. no targets modified or non-AER limit exceeded).
  * @param {Array} normalClasses - Modified non-test Apex classes
  * @param {boolean} isAer - True if AER mode is enabled
- * @param {number} maxLimit - Max non-AER classes limit before skipping
+ * @param {number} maxLimit - Max non-AER targets limit before skipping
  * @param {string} gitMode - 'pre-commit' or 'pre-push'
+ * @param {Array} eligibleFlows - Modified eligible Record-Triggered Flows
  * @returns {boolean} True if mutation testing should be skipped
  */
-function shouldSkipMutationTesting(normalClasses, isAer = true, maxLimit = 10, gitMode = 'pre-commit') {
-  if (normalClasses.length === 0) {
-    console.info(color(`ℹ️ Skipping Apex Mutation Testing: No non-test Apex class (.cls) modified in this ${gitMode}.`, 'yellow'));
+function shouldSkipMutationTesting(normalClasses, isAer = true, maxLimit = 10, gitMode = 'pre-commit', eligibleFlows = []) {
+  const totalTargets = normalClasses.length + eligibleFlows.length;
+  if (totalTargets === 0) {
+    console.info(color(`ℹ️ Skipping Mutation Testing: No eligible Apex class (.cls) or Record-Triggered Flow (.flow-meta.xml) modified in this ${gitMode}.`, 'yellow'));
     return true;
   }
 
-  if (!isAer && normalClasses.length > maxLimit) {
-    console.warn(color(`⚠️ WARNING: Skipping Apex Mutation Testing: ${normalClasses.length} modified Apex class(es) exceeds the non-AER limit of ${maxLimit}. Enable AER mode or reduce changed classes.`, 'yellow'));
+  if (!isAer && totalTargets > maxLimit) {
+    console.warn(color(`⚠️ WARNING: Skipping Mutation Testing: ${totalTargets} modified target(s) (${normalClasses.length} Apex, ${eligibleFlows.length} Flow) exceeds the non-AER limit of ${maxLimit}. Enable AER mode or reduce changed files.`, 'yellow'));
     return true;
   }
 
@@ -833,7 +990,88 @@ async function executeMutationTestForClass(targetClass, selectedTestNames, mode,
 }
 
 /**
- * Main execution flow for Apex mutation testing git hooks.
+ * Spawns Flow mutation testing process for a single target Flow and verifies mutation score.
+ * @param {Object} targetFlow - Target Flow metadata
+ * @param {string} mode - Git execution mode
+ * @param {number} currentIndex - 1-based index of current target
+ * @param {number} totalCount - Total targets count
+ * @param {Object} config - Active configuration
+ * @param {string|null} sessionReportFolder - Session report directory
+ * @returns {Promise<boolean>} True if mutation score failed threshold or command failed
+ */
+async function executeMutationTestForFlow(targetFlow, mode, currentIndex = 1, totalCount = 1, config = DEFAULT_CONFIG, sessionReportFolder = null) {
+  const isAerEnabled = getConfigValue(config, 'useAer');
+  const aerOrgAlias = getConfigValue(config, 'alias', 'aer');
+  const targetOrgAlias = getConfigValue(config, 'targetOrg', 'sfMutation') || (isAerEnabled ? aerOrgAlias : null);
+  const mutationScoreThreshold = getConfigValue(config, 'threshold', 'sfMutation');
+
+  const extraFlowFlags = buildSfFlowMutationFlags(config);
+  const targetOrgFlag = targetOrgAlias ? `-o "${targetOrgAlias}"` : '';
+
+  const lineRanges = getChangedLineRanges(mode, targetFlow.filePath);
+  const lineFlags = lineRanges.length > 0 ? lineRanges.map(range => `-l ${range}`).join(' ') : '';
+
+  const sessionFolder = sessionReportFolder || path.join('mutations', `mutation-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}`);
+  const reportFolderPath = path.join(sessionFolder, targetFlow.name);
+  fs.mkdirSync(reportFolderPath, { recursive: true });
+
+  const sfCommandString = `sf apex mutation flow run ${targetOrgFlag} -f ${targetFlow.name} ${lineFlags} ${extraFlowFlags} -r "${reportFolderPath}"`.replace(/\s+/g, ' ');
+
+  console.info(color(`\n🚀 [${currentIndex}/${totalCount}] Running Flow mutation test for ${targetFlow.name} (${isAerEnabled ? `AER: ${targetFlow.packageDirectory}` : 'Standard Org'}) ${lineFlags ? `(lines: ${lineRanges.join(', ')})` : '(full flow)'}...`, 'brightCyan'));
+
+  const startTimeMs = performance.now();
+  let capturedConsoleOutput = '';
+
+  try {
+    await new Promise((resolve, reject) => {
+      const childProcess = spawn(sfCommandString, { shell: true, env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+      childProcess.stdout.on('data', chunk => {
+        process.stdout.write(chunk);
+        capturedConsoleOutput += chunk.toString();
+      });
+      childProcess.stderr.on('data', chunk => {
+        process.stderr.write(chunk);
+        capturedConsoleOutput += chunk.toString();
+      });
+      childProcess.on('close', exitCode => (exitCode === 0 ? resolve() : reject(new Error(`Exit code ${exitCode}`))));
+    });
+
+    const totalExecutionTimeSec = ((performance.now() - startTimeMs) / 1000).toFixed(2);
+    console.info(color(`👽 Flow mutation testing for ${targetFlow.name} ended in ${totalExecutionTimeSec} seconds`, 'brightGreen'));
+
+    if (/Original tests failed/i.test(capturedConsoleOutput)) {
+      console.error(color(`\n🔍 Diagnostic Commands for Manual Debugging:`, 'yellow'));
+      if (isAerEnabled && lastAerServerCommandString) {
+        console.error(color(`  ► AER Server:  ${lastAerServerCommandString}`, 'cyan'));
+      }
+      console.error(color(`  ► SF Mutation: ${sfCommandString}\n`, 'cyan'));
+    }
+
+    const scoreRegexMatch = capturedConsoleOutput.match(/Mutation score:\s*([\d.]+)%/i);
+    if (scoreRegexMatch) {
+      const calculatedScore = parseFloat(scoreRegexMatch[1]);
+      if (calculatedScore < mutationScoreThreshold) {
+        console.error(color(`❌ REJECTED: Mutation score for Flow ${targetFlow.name} (${calculatedScore}%) is below MUTATION_THRESHOLD (${mutationScoreThreshold}%).`, 'brightRed'));
+        return true;
+      }
+    }
+  } catch (err) {
+    console.warn(color(`⚠️ WARNING: command sf apex mutation flow run -f ${targetFlow.name} failed.`, 'yellow'));
+    console.error(color(`\n🔍 Diagnostic Commands for Manual Debugging:`, 'yellow'));
+    if (isAerEnabled && lastAerServerCommandString) {
+      console.error(color(`  ► AER Server:  ${lastAerServerCommandString}`, 'cyan'));
+    }
+    console.error(color(`  ► SF Mutation: ${sfCommandString}\n`, 'cyan'));
+    const diagnosticLogPath = path.join(reportFolderPath, 'diagnostic.txt');
+    fs.writeFileSync(diagnosticLogPath, `command sf apex mutation flow run -f ${targetFlow.name} failed: ${err.message}\n\nAER Server: ${lastAerServerCommandString}\nSF Mutation: ${sfCommandString}`);
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Main execution flow for Apex & Flow mutation testing git hooks.
  */
 async function main() {
   const gitExecutionMode = process.argv[2] || 'pre-push';
@@ -844,7 +1082,9 @@ async function main() {
   const rawIgnoredPatterns = getConfigValue(activeConfig, 'ignoreClassContaining', 'sfMutation');
   const ignoredPatterns = Array.isArray(rawIgnoredPatterns) ? rawIgnoredPatterns : [];
 
-  const { normalClasses, testClasses, ignoredClasses } = getModifiedClasses(gitExecutionMode, ignoredPatterns);
+  const changedFiles = getChangedFiles(gitExecutionMode);
+  const { normalClasses, testClasses, ignoredClasses } = getModifiedClasses(gitExecutionMode, ignoredPatterns, changedFiles);
+  const { flows: modifiedFlows } = getModifiedFlows(gitExecutionMode, changedFiles);
 
   if (ignoredClasses.length > 0) {
     ignoredClasses.forEach(cls => {
@@ -852,7 +1092,20 @@ async function main() {
     });
   }
 
-  if (shouldSkipMutationTesting(normalClasses, isAerEnabled, maxNonAerLimit, gitExecutionMode)) {
+  const eligibleFlows = modifiedFlows.filter(flow => {
+    if (!isSupportedRecordTriggeredFlow(flow.filePath)) {
+      console.info(color(`ℹ️ Skipping Flow mutation testing for ${flow.name}: only Record-Triggered (Before/After Save) Flows without waits/screens are supported.`, 'yellow'));
+      return false;
+    }
+    const flowTests = findFlowTestsForFlow(flow.name, flow.packageDirectory);
+    if (flowTests.length === 0) {
+      console.info(color(`ℹ️ Skipping Flow mutation testing for ${flow.name}: No matching FlowTest (.flowtest-meta.xml) found in ${flow.packageDirectory}.`, 'yellow'));
+      return false;
+    }
+    return true;
+  });
+
+  if (shouldSkipMutationTesting(normalClasses, isAerEnabled, maxNonAerLimit, gitExecutionMode, eligibleFlows)) {
     return;
   }
 
@@ -867,27 +1120,28 @@ async function main() {
     return true;
   });
 
-  const totalClassesCount = targetClassesWithTests.length;
+  const totalTargetsCount = targetClassesWithTests.length + eligibleFlows.length;
 
-  if (totalClassesCount === 0) {
-    console.info(color(`ℹ️ Skipping Apex Mutation Testing: No modified Apex class has associated test classes.`, 'yellow'));
+  if (totalTargetsCount === 0) {
+    console.info(color(`ℹ️ Skipping Mutation Testing: No modified Apex class or Flow has associated tests.`, 'yellow'));
     return;
   }
 
-  const classNamesList = targetClassesWithTests.map(item => item.targetClass.name).join(', ');
-  console.info(color(`\n👽 Initializing Apex Mutation Testing flow for ${totalClassesCount} class(es)...`, 'brightGreen'));
-  console.info(color(`📋 Mutating: ${classNamesList}`, 'cyan'));
+  const summaryParts = [];
+  if (targetClassesWithTests.length > 0) summaryParts.push(`Apex: ${targetClassesWithTests.map(item => item.targetClass.name).join(', ')}`);
+  if (eligibleFlows.length > 0) summaryParts.push(`Flows: ${eligibleFlows.map(flow => flow.name).join(', ')}`);
+  console.info(color(`\n👽 Initializing Mutation Testing for ${totalTargetsCount} target(s)...`, 'brightGreen'));
+  console.info(color(`📋 Mutating: ${summaryParts.join(' | ')}`, 'cyan'));
 
   const timestampString = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
   const sessionReportFolder = path.join('mutations', `mutation-${timestampString}`);
 
   let isAnyScoreRejected = false;
+  let currentIndex = 0;
 
   try {
-    for (let i = 0; i < totalClassesCount; i++) {
-      const { targetClass, selectedTestNames } = targetClassesWithTests[i];
-      const currentIndex = i + 1;
-
+    for (const { targetClass, selectedTestNames } of targetClassesWithTests) {
+      currentIndex++;
       const isServerReady = await ensureAerServerRunning(targetClass.packageDirectory, activeConfig);
       if (!isServerReady) {
         console.error(color(`❌ Skipping mutation testing for ${targetClass.name}: AER server failed to initialize for package ${targetClass.packageDirectory}.`, 'brightRed'));
@@ -900,7 +1154,30 @@ async function main() {
         selectedTestNames,
         gitExecutionMode,
         currentIndex,
-        totalClassesCount,
+        totalTargetsCount,
+        activeConfig,
+        sessionReportFolder
+      );
+
+      if (isFailed) {
+        isAnyScoreRejected = true;
+      }
+    }
+
+    for (const targetFlow of eligibleFlows) {
+      currentIndex++;
+      const isServerReady = await ensureAerServerRunning(targetFlow.packageDirectory, activeConfig);
+      if (!isServerReady) {
+        console.error(color(`❌ Skipping Flow mutation testing for ${targetFlow.name}: AER server failed to initialize for package ${targetFlow.packageDirectory}.`, 'brightRed'));
+        isAnyScoreRejected = true;
+        continue;
+      }
+
+      const isFailed = await executeMutationTestForFlow(
+        targetFlow,
+        gitExecutionMode,
+        currentIndex,
+        totalTargetsCount,
         activeConfig,
         sessionReportFolder
       );
@@ -924,18 +1201,25 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_CONFIG,
+  DEFAULT_SEED_SESSION_TOKEN,
   loadConfiguration,
   getConfigValue,
   getPackageDirectory,
+  getChangedFiles,
   getChangedLineRanges,
+  hasProjectAerRc,
   buildAerServerArguments,
   buildSfMutationFlags,
+  buildSfFlowMutationFlags,
   shouldSkipMutationTesting,
   findMetadataNamesBySuffix,
   resolveTestClassesForTarget,
   getPrePushBaseRef,
   isIgnoredClass,
   getModifiedClasses,
-  aerGetAccessToken,
+  getModifiedFlows,
+  extractFlowApiNameFromTestXml,
+  isSupportedRecordTriggeredFlow,
+  findFlowTestsForFlow,
   getPrePushDiffCommand
 };
