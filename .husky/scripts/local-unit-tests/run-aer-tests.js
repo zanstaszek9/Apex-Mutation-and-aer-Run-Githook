@@ -7,7 +7,12 @@ const {
   getConfigValue,
   getPackageDirectory,
   findMetadataNamesBySuffix,
+  hasProjectAerRc,
+  getChangedFiles,
   getModifiedClasses,
+  getModifiedFlows,
+  isSupportedRecordTriggeredFlow,
+  findFlowTestsForFlow,
   resolveTestClassesForTarget
 } = require('../mutation/run-mutation-tests');
 
@@ -39,11 +44,17 @@ function collectPrecommitTests(normalClasses = [], testClasses = [], similarityT
 
 /**
  * Resolves Permission Sets and Permission Set Groups from configuration and package directory.
+ * Returns empty lists when .aerrc exists in repo root so .aerrc defaults are not overridden.
  * @param {Object} config - Active configuration object
  * @param {string} packageDirectory - Relative package directory path
+ * @param {boolean} aerRcExists - Whether .aerrc exists in repo root
  * @returns {{ permList: string[], psgList: string[] }}
  */
-function resolvePermissionSetsAndGroups(config, packageDirectory) {
+function resolvePermissionSetsAndGroups(config, packageDirectory, aerRcExists = hasProjectAerRc()) {
+  if (aerRcExists) {
+    return { permList: [], psgList: [] };
+  }
+
   let permList = [];
   const rawPerms = getConfigValue(config, 'assignPerms', 'aer');
   if (rawPerms) {
@@ -66,15 +77,16 @@ function resolvePermissionSetsAndGroups(config, packageDirectory) {
 }
 
 /**
- * Constructs direct 'aer test' CLI command string with filter, permissions, and groups.
+ * Constructs direct 'aer test' CLI command string with filter, permissions, groups, and optional JSON coverage output.
  * @param {string[]} testClassNames - Apex test class names
  * @param {string} packageDirectory - Target package directory
  * @param {string[]} permList - Assigned permission sets
  * @param {string[]} psgList - Assigned permission set groups
- * @param {string} extraFlags - Optional extra flags
+ * @param {string} extraFlags - Optional extra flags (e.g. '--skip-errors')
+ * @param {string} coverageFile - Optional path for --coverage JSON output
  * @returns {string} Executable CLI command
  */
-function buildDirectAerTestCommand(testClassNames = [], packageDirectory = 'force-app/main', permList = [], psgList = [], extraFlags = '') {
+function buildDirectAerTestCommand(testClassNames = [], packageDirectory = 'force-app/main', permList = [], psgList = [], extraFlags = '', coverageFile = '') {
   if (!Array.isArray(testClassNames) || testClassNames.length === 0) {
     return '';
   }
@@ -82,7 +94,8 @@ function buildDirectAerTestCommand(testClassNames = [], packageDirectory = 'forc
   const filterArgs = testClassNames.map(name => `-f "${name}.*"`).join(' ');
   const permArgs = permList.map(perm => `-p "${perm}"`).join(' ');
   const psgArgs = psgList.map(psg => `--assign-psg "${psg}"`).join(' ');
-  const flags = [filterArgs, permArgs, psgArgs, extraFlags].filter(Boolean).join(' ');
+  const coverageArg = coverageFile ? `--coverage "${coverageFile}"` : '';
+  const flags = [filterArgs, permArgs, psgArgs, coverageArg, extraFlags].filter(Boolean).join(' ');
   return `aer test ${packageDirectory} ${flags}`.replace(/\s+/g, ' ').trim();
 }
 
@@ -102,6 +115,106 @@ function buildAerApexRunTestCommand(testClassNames = [], outputDir = '', extraFl
   const outputDirFlag = outputDir ? `-d "${outputDir}"` : '';
   const optionalFlags = extraFlags ? ` ${extraFlags}` : '';
   return `sf aer apex run test ${classFlags} -c ${outputDirFlag}${optionalFlags}`.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Builds the executable CLI command string for standard Salesforce CLI Apex tests (non-AER mode).
+ * @param {string[]} testClassNames - Apex test class names to execute
+ * @param {string} outputDir - Directory to store JSON coverage result files
+ * @param {string} targetOrg - Optional target org alias
+ * @param {string} extraFlags - Optional extra CLI flags
+ * @returns {string} Executable CLI command
+ */
+function buildSfApexRunTestCommand(testClassNames = [], outputDir = '', targetOrg = '', extraFlags = '') {
+  if (!Array.isArray(testClassNames) || testClassNames.length === 0) {
+    return '';
+  }
+
+  const classFlags = testClassNames.map(name => `-n "${name}"`).join(' ');
+  const orgFlag = targetOrg ? `-o "${targetOrg}"` : '';
+  const outputDirFlag = outputDir ? `-d "${outputDir}"` : '';
+  const flags = [classFlags, orgFlag, '-c', '-r json', outputDirFlag, '--synchronous', extraFlags].filter(Boolean).join(' ');
+  return `sf apex run test ${flags}`.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Collects unique Flow API names grouped by packageDirectory from staged Flows and FlowTests.
+ * @param {Array} flows - Staged .flow-meta.xml objects
+ * @param {Array} flowTests - Staged .flowtest-meta.xml objects
+ * @returns {Map<string, string[]>} Map of packageDirectory -> unique Flow API names
+ */
+function collectPrecommitFlows(flows = [], flowTests = []) {
+  const flowsByPackage = new Map();
+  const addFlow = (pkg, flowName) => {
+    if (!flowName) return;
+    const key = pkg || 'force-app/main';
+    if (!flowsByPackage.has(key)) flowsByPackage.set(key, new Set());
+    flowsByPackage.get(key).add(flowName);
+  };
+
+  flowTests.forEach(ft => {
+    if (ft.flowApiName) {
+      addFlow(ft.packageDirectory, ft.flowApiName);
+    }
+  });
+
+  flows.forEach(flow => {
+    if (!isSupportedRecordTriggeredFlow(flow.filePath)) {
+      console.info(color(`ℹ️ Skipping pre-commit Flow tests for ${flow.name}: only Record-Triggered (Before/After Save) Flows without waits/screens are supported.`, 'yellow'));
+      return;
+    }
+    const matchedTests = findFlowTestsForFlow(flow.name, flow.packageDirectory);
+    if (matchedTests.length === 0) {
+      console.info(color(`ℹ️ Skipping pre-commit Flow tests for ${flow.name}: No matching FlowTest (.flowtest-meta.xml) found in ${flow.packageDirectory}.`, 'yellow'));
+      return;
+    }
+    addFlow(flow.packageDirectory, flow.name);
+  });
+
+  const result = new Map();
+  for (const [pkg, set] of flowsByPackage.entries()) {
+    result.set(pkg, Array.from(set));
+  }
+  return result;
+}
+
+/**
+ * Constructs direct 'aer test' CLI command string for Flow Tests.
+ * @param {string[]} flowNames - Flow API names
+ * @param {string} packageDirectory - Target package directory
+ * @param {string[]} permList - Assigned permission sets
+ * @param {string[]} psgList - Assigned permission set groups
+ * @param {string} extraFlags - Optional extra flags
+ * @returns {string} Executable CLI command
+ */
+function buildAerFlowTestCommand(flowNames = [], packageDirectory = 'force-app/main', permList = [], psgList = [], extraFlags = '') {
+  if (!Array.isArray(flowNames) || flowNames.length === 0) {
+    return '';
+  }
+
+  const filterArgs = flowNames.map(name => `-f "FlowTesting.${name}.*"`).join(' ');
+  const permArgs = permList.map(perm => `-p "${perm}"`).join(' ');
+  const psgArgs = psgList.map(psg => `--assign-psg "${psg}"`).join(' ');
+  const flags = [filterArgs, permArgs, psgArgs, extraFlags].filter(Boolean).join(' ');
+  return `aer test ${packageDirectory} ${flags}`.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Constructs Salesforce CLI command string for Flow Tests (non-AER mode).
+ * @param {string[]} flowNames - Flow API names
+ * @param {string} targetOrg - Optional target org alias
+ * @param {string} extraFlags - Optional extra flags
+ * @returns {string} Executable CLI command
+ */
+function buildSfFlowRunTestCommand(flowNames = [], targetOrg = '', extraFlags = '') {
+  if (!Array.isArray(flowNames) || flowNames.length === 0) {
+    return '';
+  }
+
+  const classNamesArg = flowNames.join(' ');
+  const orgFlag = targetOrg ? `-o "${targetOrg}"` : '';
+  const flags = [`--class-names ${classNamesArg}`, '--synchronous', orgFlag, extraFlags].filter(Boolean).join(' ');
+  return `sf flow run test ${flags}`.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -236,10 +349,24 @@ async function executeAerApexRunTests(commandString, outputDir = '') {
 }
 
 /**
- * Main execution flow for pre-commit Apex test runner.
+ * Resolves shared extra CLI flags for aer test / sf aer apex run test (e.g. --skip-errors, default true).
+ * Note: --skip-errors is intentionally NOT passed to aer server, which does not support it.
+ * @param {Object} config - Active configuration object
+ * @returns {string}
+ */
+function getAerTestExtraFlags(config) {
+  const skipErrors = getConfigValue(config, 'skipErrors', 'aer');
+  return skipErrors === false ? '' : '--skip-errors';
+}
+
+/**
+ * Main execution flow for pre-commit Apex & Flow test runner.
  */
 async function main() {
   const activeConfig = loadConfiguration();
+  const isAerEnabled = getConfigValue(activeConfig, 'useAer') !== false;
+  const aerTestExtraFlags = getAerTestExtraFlags(activeConfig);
+  const targetOrg = getConfigValue(activeConfig, 'targetOrg', 'sfMutation') || '';
   const rawSimilarity = getConfigValue(activeConfig, 'testClassNameSimilarity', 'aer');
   const similarityThreshold = rawSimilarity !== null && rawSimilarity !== undefined
       ? rawSimilarity
@@ -254,7 +381,9 @@ async function main() {
   const rawIgnoredPatterns = getConfigValue(activeConfig, 'ignoreClassContaining', 'sfMutation');
   const ignoredPatterns = Array.isArray(rawIgnoredPatterns) ? rawIgnoredPatterns : [];
 
-  const { normalClasses, testClasses, ignoredClasses } = getModifiedClasses('pre-commit', ignoredPatterns);
+  const stagedFiles = getChangedFiles('pre-commit');
+  const { normalClasses, testClasses, ignoredClasses } = getModifiedClasses('pre-commit', ignoredPatterns, stagedFiles);
+  const { flows: stagedFlows, flowTests: stagedFlowTests } = getModifiedFlows('pre-commit', stagedFiles);
 
   if (ignoredClasses.length > 0) {
     ignoredClasses.forEach(cls => {
@@ -263,69 +392,98 @@ async function main() {
   }
 
   const selectedTests = collectPrecommitTests(normalClasses, testClasses, similarityThreshold);
+  const flowsByPackage = collectPrecommitFlows(stagedFlows, stagedFlowTests);
 
-  if (selectedTests.length === 0) {
-    console.info(color(`ℹ️ Skipping pre-commit Apex tests: No matching Apex test classes found for staged changes.`, 'yellow'));
+  if (selectedTests.length === 0 && flowsByPackage.size === 0) {
+    console.info(color(`ℹ️ Skipping pre-commit tests: No matching Apex test classes or Flow tests found for staged changes.`, 'yellow'));
     return;
   }
 
-  const packageDir = getPackageDirectory(normalClasses[0]?.filePath || testClasses[0]?.filePath || 'force-app/main');
-  const { permList, psgList } = resolvePermissionSetsAndGroups(activeConfig, packageDir);
+  let hasAnyFailure = false;
 
-  const tempCoverageDir = path.join('.husky', '.aer-coverage-temp');
-  fs.mkdirSync(tempCoverageDir, { recursive: true });
+  if (selectedTests.length > 0) {
+    const packageDir = getPackageDirectory(normalClasses[0]?.filePath || testClasses[0]?.filePath || 'force-app/main');
+    const { permList, psgList } = resolvePermissionSetsAndGroups(activeConfig, packageDir);
 
-  const sfAerCommand = buildAerApexRunTestCommand(selectedTests, tempCoverageDir);
-  const directAerCommand = buildDirectAerTestCommand(selectedTests, packageDir, permList, psgList);
+    const tempCoverageDir = path.join('.husky', '.aer-coverage-temp');
+    fs.mkdirSync(tempCoverageDir, { recursive: true });
+    const coverageFilePath = path.join(tempCoverageDir, 'coverage.json');
 
-  console.info(color(`\n🚀 [pre-commit] Running Apex unit tests via aer for ${selectedTests.length} test class(es)...`, 'brightCyan'));
-  console.info(color(`📋 Test classes: ${selectedTests.join(', ')}`, 'cyan'));
-  console.info(color(`  ► SF Command:  ${sfAerCommand}`, 'cyan'));
-  console.info(color(`  ► AER Direct:  ${directAerCommand}\n`, 'cyan'));
+    // Direct `aer test` honors --assign-perms / --assign-psg (unlike `sf aer apex run test`)
+    const apexTestCommand = isAerEnabled
+      ? buildDirectAerTestCommand(selectedTests, packageDir, permList, psgList, aerTestExtraFlags, coverageFilePath)
+      : buildSfApexRunTestCommand(selectedTests, tempCoverageDir, targetOrg);
 
-  try {
-    const { passed: isTestsPassed, classCoverages } = await executeAerApexRunTests(sfAerCommand, tempCoverageDir);
+    console.info(color(`\n🚀 [pre-commit] Running Apex unit tests via ${isAerEnabled ? 'aer' : 'Salesforce CLI'} for ${selectedTests.length} test class(es)...`, 'brightCyan'));
+    console.info(color(`📋 Test classes: ${selectedTests.join(', ')}`, 'cyan'));
+    console.info(color(`  ► Command:     ${apexTestCommand}\n`, 'cyan'));
 
-    if (!isTestsPassed) {
-      console.error(color(`\n🔍 Diagnostic Commands for Manual Debugging:`, 'yellow'));
-      console.error(color(`  ► SF Command:  ${sfAerCommand}`, 'cyan'));
-      console.error(color(`  ► AER Direct:  ${directAerCommand}\n`, 'cyan'));
-      console.error(color(`❌ REJECTED: Pre-commit Apex tests failed. Please fix failing tests before committing.`, 'brightRed'));
-      process.exit(1);
-    }
-
-    const targetClasses = normalClasses.map(c => c.name);
-
-    if (targetClasses.length > 0) {
-      console.info(color(`\n📊 Apex Code Coverage Summary:`, 'brightCyan'));
-      let isCoverageRejected = false;
-
-      targetClasses.forEach(className => {
-        const coveragePct = classCoverages.get(className) ?? 0;
-        const thresholdText = coverageThreshold !== null && coverageThreshold > 0 ? ` (threshold: ${coverageThreshold}%)` : '';
-
-        if (coverageThreshold !== null && coverageThreshold > 0 && coveragePct < coverageThreshold) {
-          console.error(color(`  🔹 ${className.padEnd(30)} ${coveragePct}%${thresholdText} [BELOW THRESHOLD]`, 'brightRed'));
-          isCoverageRejected = true;
-        } else {
-          console.info(color(`  🔹 ${className.padEnd(30)} ${coveragePct}%${thresholdText}`, 'brightGreen'));
-        }
-      });
-
-      if (isCoverageRejected) {
-        console.error(color(`\n❌ REJECTED: Code coverage for one or more modified classes is below required threshold (${coverageThreshold}%).`, 'brightRed'));
-        process.exit(1);
-      }
-    }
-
-    console.info(color(`\n✅ Pre-commit Apex tests and code coverage checks passed successfully.`, 'brightGreen'));
-  } finally {
     try {
-      if (fs.existsSync(tempCoverageDir)) {
-        fs.rmSync(tempCoverageDir, { recursive: true, force: true });
+      const { passed: isTestsPassed, classCoverages } = await executeAerApexRunTests(apexTestCommand, tempCoverageDir);
+
+      if (!isTestsPassed) {
+        console.error(color(`\n🔍 Diagnostic Command for Manual Debugging:`, 'yellow'));
+        console.error(color(`  ► Command:     ${apexTestCommand}\n`, 'cyan'));
+        console.error(color(`❌ REJECTED: Pre-commit Apex tests failed. Please fix failing tests before committing.`, 'brightRed'));
+        hasAnyFailure = true;
+      } else {
+        const targetClasses = normalClasses.map(c => c.name);
+
+        if (targetClasses.length > 0) {
+          console.info(color(`\n📊 Apex Code Coverage Summary:`, 'brightCyan'));
+          let isCoverageRejected = false;
+
+          targetClasses.forEach(className => {
+            const coveragePct = classCoverages.get(className) ?? 0;
+            const thresholdText = coverageThreshold !== null && coverageThreshold > 0 ? ` (threshold: ${coverageThreshold}%)` : '';
+
+            if (coverageThreshold !== null && coverageThreshold > 0 && coveragePct < coverageThreshold) {
+              console.error(color(`  🔹 ${className.padEnd(30)} ${coveragePct}%${thresholdText} [BELOW THRESHOLD]`, 'brightRed'));
+              isCoverageRejected = true;
+            } else {
+              console.info(color(`  🔹 ${className.padEnd(30)} ${coveragePct}%${thresholdText}`, 'brightGreen'));
+            }
+          });
+
+          if (isCoverageRejected) {
+            console.error(color(`\n❌ REJECTED: Code coverage for one or more modified classes is below required threshold (${coverageThreshold}%).`, 'brightRed'));
+            hasAnyFailure = true;
+          }
+        }
       }
-    } catch {}
+    } finally {
+      try {
+        if (fs.existsSync(tempCoverageDir)) {
+          fs.rmSync(tempCoverageDir, { recursive: true, force: true });
+        }
+      } catch {}
+    }
   }
+
+  for (const [packageDir, flowNames] of flowsByPackage.entries()) {
+    const { permList, psgList } = resolvePermissionSetsAndGroups(activeConfig, packageDir);
+    const flowTestCommand = isAerEnabled
+      ? buildAerFlowTestCommand(flowNames, packageDir, permList, psgList, aerTestExtraFlags)
+      : buildSfFlowRunTestCommand(flowNames, targetOrg);
+
+    console.info(color(`\n🚀 [pre-commit] Running Flow tests via ${isAerEnabled ? 'aer' : 'Salesforce CLI'} for ${flowNames.length} Flow(s)...`, 'brightCyan'));
+    console.info(color(`📋 Flows: ${flowNames.join(', ')}`, 'cyan'));
+    console.info(color(`  ► Command:     ${flowTestCommand}\n`, 'cyan'));
+
+    const { passed: isFlowTestsPassed } = await executeAerApexRunTests(flowTestCommand);
+    if (!isFlowTestsPassed) {
+      console.error(color(`\n🔍 Diagnostic Command for Manual Debugging:`, 'yellow'));
+      console.error(color(`  ► Command:     ${flowTestCommand}\n`, 'cyan'));
+      console.error(color(`❌ REJECTED: Pre-commit Flow tests failed. Please fix failing Flow tests before committing.`, 'brightRed'));
+      hasAnyFailure = true;
+    }
+  }
+
+  if (hasAnyFailure) {
+    process.exit(1);
+  }
+
+  console.info(color(`\n✅ Pre-commit tests and checks passed successfully.`, 'brightGreen'));
 }
 
 if (require.main === module) {
@@ -334,9 +492,14 @@ if (require.main === module) {
 
 module.exports = {
   collectPrecommitTests,
+  collectPrecommitFlows,
   resolvePermissionSetsAndGroups,
+  getAerTestExtraFlags,
   buildDirectAerTestCommand,
   buildAerApexRunTestCommand,
+  buildSfApexRunTestCommand,
+  buildAerFlowTestCommand,
+  buildSfFlowRunTestCommand,
   parseCoverageResults,
   executeAerApexRunTests
 };

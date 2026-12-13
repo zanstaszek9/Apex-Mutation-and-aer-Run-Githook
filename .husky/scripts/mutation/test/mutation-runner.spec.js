@@ -10,18 +10,23 @@ const {
 } = require('../../utils/find-matching-tests');
 const {
   DEFAULT_CONFIG,
+  DEFAULT_SEED_SESSION_TOKEN,
   loadConfiguration,
   getConfigValue,
   getPackageDirectory,
   buildAerServerArguments,
   buildSfMutationFlags,
+  buildSfFlowMutationFlags,
   shouldSkipMutationTesting,
   resolveTestClassesForTarget,
   findMetadataNamesBySuffix,
   getPrePushBaseRef,
   isIgnoredClass,
   getModifiedClasses,
-  aerGetAccessToken,
+  getModifiedFlows,
+  extractFlowApiNameFromTestXml,
+  isSupportedRecordTriggeredFlow,
+  findFlowTestsForFlow,
   getPrePushDiffCommand
 } = require('../run-mutation-tests');
 
@@ -170,15 +175,11 @@ describe('Feature: AER vs Non-AER Execution Rules & Bulk Class Limits', () => {
 });
 
 describe('Feature: Package Directory Resolution', () => {
-  it('Scenario: Resolve Salesforce package root 2 levels above classes folder', () => {
-    const standardPath = 'force-app/core/default/classes/AccountService.cls';
-    const nestedPath = 'packages/billing/v2/default/classes/helpers/InvoiceHelper.cls';
-
-    const standardPackage = getPackageDirectory(standardPath);
-    const nestedPackage = getPackageDirectory(nestedPath);
-
-    assert.equal(standardPackage, 'force-app/core');
-    assert.equal(nestedPackage, 'packages/billing/v2');
+  it('Scenario: Resolve Salesforce package root 2 levels above classes, flows, or flowtests folder', () => {
+    assert.equal(getPackageDirectory('force-app/core/default/classes/AccountService.cls'), 'force-app/core');
+    assert.equal(getPackageDirectory('packages/billing/v2/default/classes/helpers/InvoiceHelper.cls'), 'packages/billing/v2');
+    assert.equal(getPackageDirectory('force-app/core/default/flows/Property_Before_Save.flow-meta.xml'), 'force-app/core');
+    assert.equal(getPackageDirectory('modules/crm/default/flowtests/Property_Before_Save_Hot.flowtest-meta.xml'), 'modules/crm');
   });
 });
 
@@ -235,7 +236,7 @@ describe('Feature: Configuration Loading and Deep Merging', () => {
 });
 
 describe('Feature: AER Server CLI Argument Generation & Wildcard Metadata Resolution', () => {
-  it('Scenario: Omit --assign-perms and --assign-psg flags when permission lists are empty', () => {
+  it('Scenario: Omit --assign-perms and --assign-psg flags when permission lists are empty, always include --sandbox and --seed-session-token', () => {
     const config = {
       aer: {
         assignPerms: [],
@@ -245,7 +246,7 @@ describe('Feature: AER Server CLI Argument Generation & Wildcard Metadata Resolu
     };
 
     const aerArgs = buildAerServerArguments(config, 'modules/core');
-    assert.deepEqual(aerArgs, ['server', 'modules/core']);
+    assert.deepEqual(aerArgs, ['server', 'modules/core', '--sandbox', '--seed-session-token', DEFAULT_SEED_SESSION_TOKEN]);
   });
 
   it('Scenario: Expand wildcard ["*"] to all Permission Sets and Groups in package directory', (t) => {
@@ -277,6 +278,19 @@ describe('Feature: AER Server CLI Argument Generation & Wildcard Metadata Resolu
     assert.ok(aerArgs.includes('Admin_Access'));
     assert.ok(aerArgs.includes('--assign-psg'));
     assert.ok(aerArgs.includes('Operations_PSG'));
+  });
+
+  it('Scenario: Defer permissions/features to .aerrc when .aerrc exists in repo root', () => {
+    const config = {
+      aer: {
+        assignPerms: ['SomePerm'],
+        assignPsg: ['SomePSG'],
+        features: ['PersonAccounts']
+      }
+    };
+
+    const aerArgs = buildAerServerArguments(config, 'modules/core', true);
+    assert.deepEqual(aerArgs, ['server', 'modules/core', '--sandbox', '--seed-session-token', DEFAULT_SEED_SESSION_TOKEN]);
   });
 });
 
@@ -418,32 +432,90 @@ describe('Feature: Configurable Ignored Class Patterns (.contains substring matc
   });
 });
 
-describe('Feature: AER Server Authentication & Token Extraction', () => {
-  it('Scenario: aerGetAccessToken parses auth code from html and returns tokenData object', async (t) => {
-    const mockAuthResponse = {
-      text: async () => '<html><body><a href="/callback?code=00Dxx0000001test%21secretCode">Click</a></body></html>'
-    };
-
-    const originalFetch = global.fetch;
-    global.fetch = async (url, options) => {
-      if (url.includes('/services/oauth2/token')) {
-        return {
-          json: async () => ({
-            access_token: '00Dxx0000001test!mockAccessToken',
-            instance_url: 'http://127.0.0.1:8080'
-          })
-        };
+describe('Feature: Flow Mutation Discovery, Eligibility & CLI Flag Generation', () => {
+  it('Scenario: buildSfMutationFlags uses includeApexMutators/excludeApexMutators and buildSfFlowMutationFlags uses Flow-only flags', () => {
+    const config = {
+      sfMutation: {
+        mutationGrouping: true,
+        dryRun: true,
+        skipPatterns: ['System\\.debug'],
+        testSuites: ['CoreSuite'],
+        includeTestMethods: ['testA'],
+        excludeTestMethods: ['testB'],
+        includeApexMutators: ['ArithmeticOperator'],
+        excludeApexMutators: ['BoundaryCondition'],
+        includeFlowMutators: ['DecisionOperator', 'Assignment'],
+        excludeFlowMutators: ['RecordTriggerType'],
+        apiVersion: '67.0'
       }
-      return originalFetch(url, options);
     };
 
-    try {
-      const tokenData = await aerGetAccessToken(mockAuthResponse);
-      assert.ok(tokenData, 'tokenData should be returned as parsed object');
-      assert.equal(tokenData.access_token, '00Dxx0000001test!mockAccessToken');
-    } finally {
-      global.fetch = originalFetch;
-    }
+    const apexFlags = buildSfMutationFlags(config);
+    assert.ok(apexFlags.includes('--mutation-grouping'));
+    assert.ok(apexFlags.includes('--include-mutators ArithmeticOperator'));
+    assert.ok(apexFlags.includes('--exclude-mutators BoundaryCondition'));
+
+    const flowFlags = buildSfFlowMutationFlags(config);
+    assert.ok(flowFlags.includes('--dry-run'));
+    assert.ok(flowFlags.includes('--include-mutators DecisionOperator Assignment'));
+    assert.ok(flowFlags.includes('--exclude-mutators RecordTriggerType'));
+    assert.ok(flowFlags.includes('--api-version 67.0'));
+    assert.ok(!flowFlags.includes('--mutation-grouping'), 'Flow flags must omit --mutation-grouping');
+    assert.ok(!flowFlags.includes('-s '), 'Flow flags must omit -s skipPatterns');
+    assert.ok(!flowFlags.includes('--test-suite'), 'Flow flags must omit --test-suite');
+    assert.ok(!flowFlags.includes('--include-test-methods'), 'Flow flags must omit Apex test method flags');
+  });
+
+  it('Scenario: isSupportedRecordTriggeredFlow accepts RecordBeforeSave/RecordAfterSave and rejects Screen, Autolaunched, Delete, and Waits Flows', (t) => {
+    mockVirtualFs(t, {}, {
+      'flows/BeforeSave.flow-meta.xml': '<Flow><processType>AutoLaunchedFlow</processType><start><triggerType>RecordBeforeSave</triggerType></start></Flow>',
+      'flows/AfterSave.flow-meta.xml': '<Flow><processType>AutoLaunchedFlow</processType><start><triggerType>RecordAfterSave</triggerType></start></Flow>',
+      'flows/AutolaunchedNoTrigger.flow-meta.xml': '<Flow><processType>AutoLaunchedFlow</processType><start></start></Flow>',
+      'flows/ScreenFlow.flow-meta.xml': '<Flow><processType>Flow</processType><screens><name>S1</name></screens></Flow>',
+      'flows/DeleteFlow.flow-meta.xml': '<Flow><processType>AutoLaunchedFlow</processType><start><triggerType>RecordBeforeDelete</triggerType></start></Flow>',
+      'flows/WithWaits.flow-meta.xml': '<Flow><processType>AutoLaunchedFlow</processType><start><triggerType>RecordAfterSave</triggerType></start><waits><name>W1</name></waits></Flow>'
+    });
+
+    assert.equal(isSupportedRecordTriggeredFlow('flows/BeforeSave.flow-meta.xml'), true);
+    assert.equal(isSupportedRecordTriggeredFlow('flows/AfterSave.flow-meta.xml'), true);
+    assert.equal(isSupportedRecordTriggeredFlow('flows/AutolaunchedNoTrigger.flow-meta.xml'), false);
+    assert.equal(isSupportedRecordTriggeredFlow('flows/ScreenFlow.flow-meta.xml'), false);
+    assert.equal(isSupportedRecordTriggeredFlow('flows/DeleteFlow.flow-meta.xml'), false);
+    assert.equal(isSupportedRecordTriggeredFlow('flows/WithWaits.flow-meta.xml'), false);
+  });
+
+  it('Scenario: findFlowTestsForFlow and getModifiedFlows discover matching FlowTests by <flowApiName>', (t) => {
+    mockVirtualFs(t, {
+      'force-app/main': [{ name: 'flowtests', isDirectory: true }],
+      'force-app/main/flowtests': [
+        'Property_Before_Save_Hot.flowtest-meta.xml',
+        'Other_Flow_Test.flowtest-meta.xml'
+      ]
+    }, {
+      'force-app/main/flowtests/Property_Before_Save_Hot.flowtest-meta.xml': '<FlowTest><flowApiName>Property_Before_Save</flowApiName></FlowTest>',
+      'force-app/main/flowtests/Other_Flow_Test.flowtest-meta.xml': '<FlowTest><flowApiName>Other_Flow</flowApiName></FlowTest>'
+    });
+
+    assert.deepEqual(findFlowTestsForFlow('Property_Before_Save', 'force-app/main'), ['Property_Before_Save_Hot']);
+    assert.deepEqual(findFlowTestsForFlow('No_Tests_Flow', 'force-app/main'), []);
+    assert.equal(extractFlowApiNameFromTestXml('<FlowTest><flowApiName>My_Flow</flowApiName></FlowTest>'), 'My_Flow');
+
+    const { flows, flowTests } = getModifiedFlows('pre-push', [
+      'force-app/main/default/flows/Property_Before_Save.flow-meta.xml',
+      'force-app/main/flowtests/Property_Before_Save_Hot.flowtest-meta.xml'
+    ]);
+    assert.equal(flows.length, 1);
+    assert.equal(flows[0].name, 'Property_Before_Save');
+    assert.equal(flowTests.length, 1);
+    assert.equal(flowTests[0].flowApiName, 'Property_Before_Save');
+  });
+
+  it('Scenario: shouldSkipMutationTesting counts Apex + Flow combined against maxClassesToRunWithoutAer', () => {
+    const classes = Array.from({ length: 6 }, (_, i) => ({ name: `Class${i}` }));
+    const flows = Array.from({ length: 5 }, (_, i) => ({ name: `Flow_${i}` }));
+    assert.equal(shouldSkipMutationTesting(classes, false, 10, 'pre-push', flows), true);
+    assert.equal(shouldSkipMutationTesting(classes, true, 10, 'pre-push', flows), false);
+    assert.equal(shouldSkipMutationTesting([], true, 10, 'pre-push', flows), false);
   });
 });
 
